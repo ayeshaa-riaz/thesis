@@ -51,6 +51,7 @@ class ResNet18(nn.Module):
         
         # Classifier
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.dropout = nn.Dropout(p=0.0)  # Standard: ResNet typically doesn't use dropout (BatchNorm provides regularization)
         self.fc = nn.Linear(512 * BasicBlock.expansion, num_classes)
         
         # Initialize weights
@@ -80,6 +81,7 @@ class ResNet18(nn.Module):
         x = self.layer4(x)
         x = self.avgpool(x)
         x = x.view(x.size(0), -1)
+        x = self.dropout(x)  # Apply dropout before final layer
         x = self.fc(x)
         return x
 

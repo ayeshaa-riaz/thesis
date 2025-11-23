@@ -1,11 +1,11 @@
 # ResNet-18 with Novel Pruning and Quantization Approach
 
-This project implements a novel combined pruning-aware and quantization-aware training approach for ResNet-18 on CIFAR-100. The method alternates between structural pruning (based on L1 norm thresholding) and 8-bit fake quantization during training.
+This project implements a novel combined pruning-aware and quantization-aware training approach for ResNet-18 on CIFAR-100. The method alternates between structural pruning (based on L1 norm thresholding) and 16-bit fake quantization during training.
 
 ## Key Features
 
 1. **Structural Pruning**: L1 norm-based filter/channel pruning with threshold masking
-2. **8-bit Fake Quantization**: Quantization-aware training with fake quantization
+2. **16-bit Fake Quantization**: Quantization-aware training with fake quantization
 3. **Combined Training**: Pruning and quantization applied simultaneously during training
 4. **Novel Approach**: Custom implementation without using built-in pruning/quantization libraries
 
@@ -13,14 +13,14 @@ This project implements a novel combined pruning-aware and quantization-aware tr
 
 - **ResNet-18**: Standard ResNet-18 architecture adapted for CIFAR-100 (100 classes)
 - **Pruning**: Filters are masked based on L1 norm threshold, but all weights are still updated during backpropagation
-- **Quantization**: 8-bit fake quantization applied to weights and activations
+- **Quantization**: 16-bit fake quantization applied to weights and activations
 
 ## Training Process
 
 The training loop follows this novel approach:
 
 1. **Mask filters/channels** based on L1 norm threshold
-2. **Apply 8-bit fake quantization** to weights
+2. **Apply 16-bit fake quantization** to weights
 3. **Forward pass** and compute loss
 4. **Backward pass** - gradients computed for all weights
 5. **Update all weights** (pruned filters remain zero due to masking)
@@ -86,7 +86,7 @@ history = trainer.train(num_epochs=200)
 .
 ├── resnet18.py          # ResNet-18 architecture
 ├── pruning.py           # L1 norm-based structural pruner
-├── quantization.py      # 8-bit fake quantization module
+├── quantization.py      # 16-bit fake quantization module
 ├── data_loader.py       # CIFAR-100 data loading utilities
 ├── train.py             # Main training script with combined approach
 ├── requirements.txt     # Python dependencies
@@ -101,7 +101,7 @@ history = trainer.train(num_epochs=200)
 
 3. **L1 Norm Thresholding**: Dynamic threshold calculation based on pruning ratio, applied per-epoch to maintain target sparsity.
 
-4. **Fake Quantization Integration**: 8-bit quantization is applied during forward pass while maintaining full precision for gradients.
+4. **Fake Quantization Integration**: 16-bit quantization is applied during forward pass while maintaining full precision for gradients.
 
 ## Results
 

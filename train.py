@@ -1,10 +1,11 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, ReduceLROnPlateau, StepLR
 import time
 import os
 from tqdm import tqdm
+import numpy as np
 
 from resnet18 import ResNet18
 from pruning import StructuralPruner
@@ -14,8 +15,7 @@ from data_loader import get_cifar100_loaders
 
 class PruningQuantizationTrainer:
     """
-    Combined Pruning-Aware and Quantization-Aware Training.
-    Alternates between masking (pruning) and quantization during training.
+    
     """
     
     def __init__(self, model, train_loader, val_loader, device, 
@@ -35,15 +35,34 @@ class PruningQuantizationTrainer:
             quantize_activations=quantize_activations
         )
         
-        # Loss and optimizer
+        # Loss function (standard: no label smoothing for ResNet on CIFAR-100)
+        self.label_smoothing = 0.0  # Standard papers don't use label smoothing for ResNet on CIFAR-100
         self.criterion = nn.CrossEntropyLoss()
+        
+        # Optimizer: Standard SGD settings from papers
         self.optimizer = optim.SGD(
             model.parameters(),
-            lr=0.1,
-            momentum=0.9,
-            weight_decay=5e-4
+            lr=0.1,  # Standard initial LR
+            momentum=0.9,  # Standard momentum
+            weight_decay=5e-4  # Standard weight decay (0.0005) from papers
         )
-        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=200)
+        
+        # Learning rate scheduler: StepLR (standard for ResNet on CIFAR-100)
+        # Divide by 10 at epochs 60, 120, 160 (for 200 epochs) or 100, 150 (for 200 epochs)
+        # Using StepLR with step_size=60, gamma=0.1 (divide by 10 every 60 epochs)
+        self.scheduler = StepLR(
+            self.optimizer,
+            step_size=60,  # Reduce LR every 60 epochs
+            gamma=0.1  # Divide by 10
+        )
+        
+        # Gradient clipping threshold
+        self.max_grad_norm = 1.0
+        
+        # Early stopping (standard: longer patience for full training)
+        self.patience = 30  # Standard: allow more epochs for convergence
+        self.best_val_acc = 0.0
+        self.epochs_without_improvement = 0
         
         # Training history
         self.history = {
@@ -56,13 +75,65 @@ class PruningQuantizationTrainer:
         }
     
     def train_epoch(self, epoch, apply_pruning=True, apply_quantization=True):
-        """Train for one epoch with pruning and quantization"""
+        """
+        Train for one epoch with pruning and quantization.
+        
+        ARCHITECTURE FLOW (per epoch):
+        ==============================
+        
+        STEP 1: Calculate Pruning Criteria & Update Masks (at start of epoch)
+        ---------------------------------------------------------
+        - Compute filter/channel importance (L1 norm of weights)
+        - Calculate thresholds based on pruning ratio
+        - Create/update masks (zero out pruned filters)
+        - Apply masks directly to weights (hard masking)
+        
+        STEP 2: For each batch:
+        -----------------------
+        
+        2a. FORWARD PASS WITH MASKING & FAKE QUANTIZATION:
+            - Input → Conv Layer
+            - [MASKING]: Weights already masked from Step 1 (pruned weights = 0)
+            - [FAKE QUANTIZATION]: Activation quantization hooks apply during forward
+              (activations quantized → dequantized, gradients flow through)
+            - Output → Next Layer (repeat for all layers)
+            - Final output → Loss calculation
+        
+        2b. CALCULATE LOSS:
+            - Compute CrossEntropyLoss between outputs and targets
+        
+        2c. BACKWARD PASS:
+            - Compute gradients for all weights (including pruned ones)
+            - Gradients flow through fake quantization (straight-through estimator)
+            - Apply gradient clipping
+        
+        2d. UPDATE ALL WEIGHTS:
+            - Optimizer.step() updates all weights (including previously pruned ones)
+            - Previously pruned weights may have grown back (become non-zero)
+            - Previously non-pruned weights may have shrunk
+        
+        2e. RECALCULATE PRUNING CRITERIA & RE-APPLY MASKS:
+            - Recalculate which filters to mask based on updated weights
+            - Previously pruned filters that grew back → re-mask them
+            - Previously non-pruned filters that shrunk → mask them now
+            - Apply masks to zero out the newly determined pruned filters
+        
+        STEP 3: Next epoch repeats from Step 1
+        ---------------------------------------
+        - Recalculate pruning criteria based on updated weights
+        - Update masks (may prune different filters if weights changed)
+        - Continue training...
+        """
         self.model.train()
         running_loss = 0.0
         correct = 0
         total = 0
         
-        # Apply pruning at the start of epoch
+        # ============================================================
+        # STEP 1: Calculate Pruning Criteria & Update Masks
+        # ============================================================
+        # At start of epoch: compute filter importance, calculate thresholds,
+        # create masks, and apply them to weights (zero out pruned filters)
         if apply_pruning:
             threshold, actual_ratio = self.pruner.prune()
             self.history['pruning_ratios'].append(actual_ratio)
@@ -82,20 +153,58 @@ class PruningQuantizationTrainer:
             else:
                 self.quantizer.disable()
             
-            # Forward pass (quantization applied via hooks)
+            # ============================================================
+            # STEP 2a: FORWARD PASS WITH MASKING & FAKE QUANTIZATION
+            # ============================================================
+            # During forward pass:
+            # 1. Weights are already masked (pruned weights = 0 from Step 1)
+            # 2. Fake quantization hooks quantize activations after each conv layer
+            #    (quantize → dequantize, gradients flow through via straight-through)
             self.optimizer.zero_grad()
-            outputs = self.model(inputs)
-            loss = self.criterion(outputs, targets)
+            outputs = self.model(inputs)  # Forward: masking + quantization applied
             
-            # Backward pass
+            # ============================================================
+            # STEP 2b: CALCULATE LOSS
+            # ============================================================
+            if self.label_smoothing > 0:
+                num_classes = outputs.size(1)
+                smooth_targets = torch.zeros_like(outputs)
+                smooth_targets.fill_(self.label_smoothing / (num_classes - 1))
+                smooth_targets.scatter_(1, targets.unsqueeze(1), 1.0 - self.label_smoothing)
+                loss = -torch.sum(smooth_targets * nn.functional.log_softmax(outputs, dim=1), dim=1).mean()
+            else:
+                loss = self.criterion(outputs, targets)
+            
+            # ============================================================
+            # STEP 2c: BACKWARD PASS
+            # ============================================================
+            # Compute gradients for all weights (including pruned ones)
+            # Gradients flow through fake quantization (straight-through estimator)
             loss.backward()
             
-            # Apply masks again after gradient computation (pruning-aware)
-            if apply_pruning:
-                self.pruner.apply_masks()
+            # Gradient clipping (optional, not standard but can help with pruning/quantization)
+            # Standard ResNet training doesn't use gradient clipping, but we keep it for stability
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
             
-            # Update weights (all weights updated, but pruned ones remain zero)
+            # ============================================================
+            # STEP 2d: UPDATE ALL WEIGHTS
+            # ============================================================
+            # Optimizer updates all weights (including previously pruned ones)
+            # Some pruned weights may have grown back, some non-pruned may have shrunk
             self.optimizer.step()
+            
+            # ============================================================
+            # STEP 2e: RECALCULATE PRUNING CRITERIA & RE-APPLY MASKS
+            # ============================================================
+            # After weight update, recalculate which filters to mask:
+            # - Previously pruned filters may have grown back (need to re-mask)
+            # - Previously non-pruned filters may have shrunk (should now be pruned)
+            # - Recalculate criteria based on updated weights, then apply masks
+            if apply_pruning:
+                # Recalculate pruning criteria (which filters to mask based on updated weights)
+                threshold, actual_ratio = self.pruner.prune()
+                # Apply the newly calculated masks (zero out pruned filters)
+                self.pruner.apply_masks()
             
             # Statistics
             running_loss += loss.item()
@@ -167,41 +276,46 @@ class PruningQuantizationTrainer:
         
         return epoch_loss, epoch_acc
     
-    def train(self, num_epochs=200, save_dir='./checkpoints'):
+    def train(self, num_epochs=100, save_dir='./checkpoints'):
         """Main training loop"""
         os.makedirs(save_dir, exist_ok=True)
         best_acc = 0.0
+        self.best_val_acc = 0.0  # Reset for this training run
+        self.epochs_without_improvement = 0  # Reset for this training run
         
         print("Starting Pruning-Aware and Quantization-Aware Training...")
-        print(f"Initial pruning ratio: {self.pruner.pruning_ratio}")
         print(f"Quantize weights: {self.quantizer.quantize_weights}")
         print(f"Quantize activations: {self.quantizer.quantize_activations}")
+        print(f"Regularization: Dropout=0.0, Label Smoothing={self.label_smoothing}, Weight Decay={self.optimizer.param_groups[0]['weight_decay']}")
+        print(f"LR Schedule: StepLR (step_size=60, gamma=0.1) - LR divided by 10 every 60 epochs")
         self._first_val = True  # Flag for first validation debug
+        
+        # Simple pruning schedule: 30% from start, increase to 40% if val_acc > 80%
+        self.pruner.pruning_ratio = 0.30  # Start with 30% pruning after warmup
+        final_pruning_ratio = 0.40  # 40% - only if validation accuracy > 80%
+        accuracy_threshold = 80.0  # Increase to 40% only if val_acc > 80%
+        best_val_acc_at_30 = 0.0  # Track best validation accuracy at 30% pruning
+        check_40_percent_epoch = self.warmup_epochs + 30  # Check at epoch 40 (10+30) if we can go to 40%
+        increased_to_40 = False  # Track if we've increased to 40%
         
         for epoch in range(1, num_epochs + 1):
             start_time = time.time()
             
             # Warmup: train without pruning/quantization for first few epochs
-            # Then gradually introduce pruning, then quantization
+            # Then enable pruning + quantization at 30%
             if epoch <= self.warmup_epochs:
                 apply_pruning = False
                 apply_quantization = False
                 if epoch == 1:
                     print(f'\n[Warmup Phase] Training without pruning/quantization for {self.warmup_epochs} epochs...')
                 if epoch == self.warmup_epochs:
-                    print(f'\n[Warmup Complete] Now enabling pruning (quantization will be enabled gradually)...')
-            elif epoch <= self.warmup_epochs + 5:
-                # Enable pruning first, but not quantization yet
-                apply_pruning = True
-                apply_quantization = False
-                if epoch == self.warmup_epochs + 1:
-                    print(f'\n[Pruning Phase] Enabling pruning for 5 epochs before adding quantization...')
+                    print(f'\n[Warmup Complete] Now enabling 30% pruning + quantization (weights & activations)...')
             else:
-                # Enable quantization (activation only - weight quantization disabled due to gradient issues)
+                # Enable both pruning and quantization - flow: prune → quantize → loss
                 apply_pruning = True
                 apply_quantization = True
-                if epoch == self.warmup_epochs + 6:
-                    print(f'\n[Full Training] Now enabling pruning + activation quantization (weight quantization disabled)...')
+                if epoch == self.warmup_epochs + 1:
+                    print(f'\n[Pruning + Quantization Phase] Enabling 30% pruning + quantization (weights & activations)...')
             
             # Train
             train_loss, train_acc = self.train_epoch(
@@ -213,7 +327,7 @@ class PruningQuantizationTrainer:
             # Validate
             val_loss, val_acc = self.validate()
             
-            # Update learning rate
+            # Update learning rate (StepLR doesn't need validation accuracy)
             self.scheduler.step()
             
             # Save history
@@ -222,6 +336,20 @@ class PruningQuantizationTrainer:
             self.history['val_loss'].append(val_loss)
             self.history['val_acc'].append(val_acc)
             
+            # Track best validation accuracy at 30% pruning
+            if self.pruner.pruning_ratio == 0.30 and not increased_to_40:
+                if val_acc > best_val_acc_at_30:
+                    best_val_acc_at_30 = val_acc
+            
+            # Check if we should increase to 40% pruning (only if validation accuracy > 80%)
+            if epoch == check_40_percent_epoch and not increased_to_40:
+                if best_val_acc_at_30 > accuracy_threshold:
+                    self.pruner.pruning_ratio = final_pruning_ratio
+                    increased_to_40 = True
+                    print(f'\n[Pruning Update] Best validation accuracy at 30% ({best_val_acc_at_30:.2f}%) is > {accuracy_threshold}%. Increasing to 40% pruning...')
+                else:
+                    print(f'\n[Pruning Update] Best validation accuracy at 30% ({best_val_acc_at_30:.2f}%) is <= {accuracy_threshold}%. Staying at 30% pruning.')
+            
             # Print statistics
             epoch_time = time.time() - start_time
             pruning_ratio = self.history['pruning_ratios'][-1] if self.history['pruning_ratios'] else 0.0
@@ -229,12 +357,19 @@ class PruningQuantizationTrainer:
             print(f'\nEpoch {epoch}/{num_epochs} ({epoch_time:.2f}s)')
             print(f'Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.2f}%')
             print(f'Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.2f}%')
-            print(f'Pruning Ratio: {pruning_ratio:.4f} | Permanent Pruning Ratio: {permanent_ratio:.4f}')
+            current_pruning_ratio = self.pruner.pruning_ratio
+            print(f'Pruning Ratio: {current_pruning_ratio:.4f} (actual: {pruning_ratio:.4f}) | Permanent Pruning Ratio: {permanent_ratio:.4f}')
+            if self.pruner.pruning_ratio == 0.30 and not increased_to_40:
+                print(f'Best Val Acc at 30%: {best_val_acc_at_30:.2f}% (need > {accuracy_threshold}% for 40%)')
+            elif self.pruner.pruning_ratio == 0.40:
+                print(f'Pruning increased to 40% (best val acc at 30% was {best_val_acc_at_30:.2f}%)')
             print(f'Learning Rate: {self.optimizer.param_groups[0]["lr"]:.6f}')
             
-            # Save best model
+            # Save best model and check for early stopping
             if val_acc > best_acc:
                 best_acc = val_acc
+                self.best_val_acc = val_acc
+                self.epochs_without_improvement = 0
                 torch.save({
                     'epoch': epoch,
                     'model_state_dict': self.model.state_dict(),
@@ -245,6 +380,15 @@ class PruningQuantizationTrainer:
                     'history': self.history
                 }, os.path.join(save_dir, 'best_model.pth'))
                 print(f'*** New best model saved with accuracy: {best_acc:.2f}% ***')
+            else:
+                self.epochs_without_improvement += 1
+            
+            # Early stopping
+            if self.epochs_without_improvement >= self.patience:
+                print(f'\nEarly stopping triggered after {epoch} epochs.')
+                print(f'No improvement for {self.patience} epochs.')
+                print(f'Best validation accuracy: {best_acc:.2f}%')
+                break
             
             # Save checkpoint
             if epoch % 50 == 0:
@@ -265,10 +409,11 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Using device: {device}')
     
-    # Hyperparameters
-    batch_size = 128
-    num_epochs = 200
-    pruning_ratio = 0.3  # Prune 30% of filters
+    # Hyperparameters (standard settings from papers)
+    batch_size = 128  # Standard batch size
+    num_epochs = 200  # Standard: 200-300 epochs for CIFAR-100
+    initial_pruning_ratio = 0.2  # Start with 20% pruning
+    final_pruning_ratio = 0.4     # Then increase to 40% (20% + 20%)
     num_workers = 4
     
     # Load data
@@ -288,13 +433,13 @@ def main():
     print(f'Total parameters: {total_params:,}')
     print(f'Trainable parameters: {trainable_params:,}')
     
-    # Create trainer
+    # Create trainer (pruning_ratio will be set to 30% after warmup, then 40% if val_acc > 80%)
     trainer = PruningQuantizationTrainer(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
         device=device,
-        pruning_ratio=pruning_ratio,
+        pruning_ratio=0.30,  # Start with 30% (will be set after warmup)
         quantize_weights=True,
         quantize_activations=True
     )

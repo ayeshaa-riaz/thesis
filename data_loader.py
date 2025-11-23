@@ -16,12 +16,12 @@ def get_cifar100_loaders(batch_size=128, num_workers=4, data_dir='./data'):
         train_loader: Training data loader
         val_loader: Validation data loader
     """
-    # Data augmentation for training
+    # Standard data augmentation for CIFAR-100 (from papers)
     train_transform = transforms.Compose([
-        transforms.RandomCrop(32, padding=4),
-        transforms.RandomHorizontalFlip(),
+        transforms.RandomCrop(32, padding=4),  # Standard: 4-pixel padding
+        transforms.RandomHorizontalFlip(),  # Standard: random horizontal flip
         transforms.ToTensor(),
-        transforms.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))
+        transforms.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))  # CIFAR-100 mean/std
     ])
     
     # No augmentation for validation

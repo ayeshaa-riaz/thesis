@@ -1,21 +1,22 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
-class FakeQuantize8Bit(nn.Module):
+class FakeQuantize16Bit(nn.Module):
     """
-    Fake 8-bit quantization module.
-    Quantizes weights and activations to 8-bit during forward pass,
+    Fake 16-bit quantization module.
+    Quantizes weights and activations to 16-bit during forward pass,
     but maintains full precision for gradient computation.
     """
     
-    def __init__(self, num_bits=8, symmetric=False):
+    def __init__(self, num_bits=16, symmetric=False):
         """
         Args:
-            num_bits: Number of bits for quantization (default 8)
+            num_bits: Number of bits for quantization (default 16)
             symmetric: If True, use symmetric quantization around zero
         """
-        super(FakeQuantize8Bit, self).__init__()
+        super(FakeQuantize16Bit, self).__init__()
         self.num_bits = num_bits
         self.symmetric = symmetric
         self.quant_max = 2 ** (num_bits - 1) - 1
@@ -23,7 +24,7 @@ class FakeQuantize8Bit(nn.Module):
     
     def forward(self, x):
         """
-        Quantize input to 8-bit and dequantize back to float.
+        Quantize input to 16-bit and dequantize back to float.
         This allows gradients to flow through during backpropagation.
         """
         # Compute scale
@@ -93,24 +94,12 @@ class QuantizationAwareTraining:
         for name, module in model.named_modules():
             if isinstance(module, nn.Conv2d):
                 if quantize_weights:
-                    self.quantizers[f'{name}_weight'] = FakeQuantize8Bit(symmetric=True).to(next(module.parameters()).device)
+                    self.quantizers[f'{name}_weight'] = FakeQuantize16Bit(symmetric=True).to(next(module.parameters()).device)
                 if quantize_activations:
-                    self.quantizers[f'{name}_activation'] = FakeQuantize8Bit(symmetric=False).to(next(module.parameters()).device)
+                    self.quantizers[f'{name}_activation'] = FakeQuantize16Bit(symmetric=False).to(next(module.parameters()).device)
         
         # Register forward hooks to quantize weights during forward pass
         self._register_hooks()
-    
-    def _quantize_weight_hook(self, name):
-        """Create a hook function to quantize weights"""
-        # NOTE: Weight quantization in pre-hooks is problematic because it breaks
-        # the optimizer's parameter tracking. For now, we'll skip weight quantization
-        # and only use activation quantization, which works correctly.
-        # Weight quantization would require wrapping the convolution operation functionally.
-        def hook(module, input):
-            # Disabled for now - weight quantization breaks gradient flow
-            # TODO: Implement functional convolution wrapper for proper weight quantization
-            pass
-        return hook
     
     def _quantize_activation_hook(self, name):
         """Create a hook function to quantize activations"""
@@ -128,9 +117,43 @@ class QuantizationAwareTraining:
         """Register forward hooks for quantization"""
         for name, module in self.model.named_modules():
             if isinstance(module, nn.Conv2d):
-                # Hook to quantize weights before convolution
-                hook = module.register_forward_pre_hook(self._quantize_weight_hook(name))
-                self.hooks.append(hook)
+                # For weight quantization, we need to replace the forward pass
+                # We'll use a forward hook that intercepts and replaces the output
+                if self.quantize_weights:
+                    # Create a wrapper that quantizes weights during forward
+                    original_forward = module.forward
+                    
+                    # Capture variables by value using default arguments (fixes closure issue)
+                    def make_quantized_forward(layer_name, layer_module, orig_forward):
+                        def quantized_forward(x):
+                            if self.enabled:
+                                quantizer_key = f'{layer_name}_weight'
+                                if quantizer_key in self.quantizers:
+                                    quantizer = self.quantizers[quantizer_key]
+                                    # Quantize weights for this forward pass
+                                    quantized_weight = quantizer(layer_module.weight)
+                                    
+                                    # Use functional convolution with quantized weights
+                                    return F.conv2d(
+                                        x,
+                                        quantized_weight,
+                                        layer_module.bias,
+                                        layer_module.stride,
+                                        layer_module.padding,
+                                        layer_module.dilation,
+                                        layer_module.groups
+                                    )
+                            # Fallback to original forward if quantization disabled
+                            return orig_forward(x)
+                        return quantized_forward
+                    
+                    # Create the quantized forward with captured variables
+                    quantized_forward = make_quantized_forward(name, module, original_forward)
+                    
+                    # Replace the forward method
+                    module.forward = quantized_forward
+                    # Store original forward for potential restoration
+                    module._original_forward = original_forward
                 
                 # Hook to quantize activations after convolution
                 if self.quantize_activations:
@@ -146,10 +169,17 @@ class QuantizationAwareTraining:
         self.enabled = False
     
     def remove_hooks(self):
-        """Remove all registered hooks"""
+        """Remove all registered hooks and restore original forward methods"""
         for hook in self.hooks:
             hook.remove()
         self.hooks = []
+        
+        # Restore original forward methods for weight quantization
+        if self.quantize_weights:
+            for name, module in self.model.named_modules():
+                if isinstance(module, nn.Conv2d) and hasattr(module, '_original_forward'):
+                    module.forward = module._original_forward
+                    delattr(module, '_original_forward')
     
     def quantize_model_weights(self):
         """

@@ -1,173 +1,233 @@
 import torch
 import torch.nn as nn
-import numpy as np
+import torch.nn.functional as F
 
 
 class StructuralPruner:
     """
-    Structural Pruner using L1 norm-based channel/filter pruning.
-    Masks filters or channels based on L1 norm threshold.
-    Tracks consecutive mask epochs and permanently masks filters after 20 consecutive epochs.
+    Layer-wise structured pruning (filter/channel pruning)
+    with BatchNorm + bias masking support.
+    Supports learnable pruning ratio.
     """
-    
-    def __init__(self, model, pruning_ratio=0.3, threshold=None, permanent_mask_epochs=20):
-        """
-        Args:
-            model: ResNet model
-            pruning_ratio: Target ratio of filters to prune (0.0 to 1.0)
-            threshold: Optional fixed threshold. If None, calculated from pruning_ratio
-            permanent_mask_epochs: Number of consecutive epochs before permanent masking (default: 20)
-        """
+
+    def __init__(self, model, pruning_ratio=0.3, min_channels=4, learnable_ratio=False):
         self.model = model
-        self.pruning_ratio = pruning_ratio
-        self.threshold = threshold
-        self.permanent_mask_epochs = permanent_mask_epochs
+        self.min_channels = min_channels
+        self.learnable_ratio = learnable_ratio
+        
+        # Learnable pruning ratio parameter (using sigmoid to keep in [0, 1])
+        if learnable_ratio:
+            # Initialize to desired pruning ratio using inverse sigmoid
+            initial_value = torch.tensor(pruning_ratio, requires_grad=True)
+            # Use logit to initialize: logit(p) = log(p / (1-p))
+            # Clamp to avoid extreme values
+            initial_logit = torch.logit(torch.clamp(initial_value, 0.01, 0.99))
+            self.pruning_ratio_param = nn.Parameter(initial_logit)
+            self.pruning_ratio = None  # Will be computed from parameter
+        else:
+            self.pruning_ratio = pruning_ratio
+            self.pruning_ratio_param = None
+
+        # store masks per conv layer
         self.masks = {}
-        self.permanent_masks = {}  # Filters permanently masked after 20 consecutive epochs
-        self.consecutive_mask_counts = {}  # Track consecutive epochs each filter is masked
-        self.conv_layers = []
+        self.forward_hooks = []  # Store hooks for learnable pruning
+        self.use_soft_mask = False
+
+        # map conv → batchnorm automatically
+        self.bn_map = self._build_bn_map()
         
-        # Collect all convolutional layers
-        for name, module in model.named_modules():
+        # Register forward hooks for learnable pruning (apply mask during forward pass)
+        if learnable_ratio:
+            self._register_forward_hooks()
+    
+    def get_pruning_ratio(self):
+        """Get current pruning ratio (learnable or fixed)"""
+        if self.learnable_ratio:
+            # Apply sigmoid to keep in [0, 1]
+            return torch.sigmoid(self.pruning_ratio_param).item()
+        else:
+            return self.pruning_ratio
+
+    def _build_bn_map(self):
+        """Find BN layers that directly follow Conv2D layers."""
+        bn_map = {}
+        prev = None
+        for module in self.model.modules():
             if isinstance(module, nn.Conv2d):
-                self.conv_layers.append((name, module))
-                # Initialize tracking for each layer
-                num_filters = module.weight.data.shape[0]
-                self.consecutive_mask_counts[name] = torch.zeros(num_filters, dtype=torch.long)
-                self.permanent_masks[name] = torch.ones(num_filters, dtype=torch.float32).to(module.weight.device)
+                prev = module
+            elif isinstance(module, nn.BatchNorm2d) and prev is not None:
+                bn_map[prev] = module
+                prev = None
+        return bn_map
     
-    def compute_l1_norms(self):
-        """Compute L1 norms for all filters/channels in convolutional layers"""
-        l1_norms = {}
+    def _register_forward_hooks(self):
+        """Register forward hooks to apply masks during forward pass (for gradients)"""
+        def make_mask_hook(layer):
+            def hook(module, input, output):
+                if layer in self.masks and self.use_soft_mask:
+                    # Apply mask during forward pass (gradients flow through)
+                    mask = self.masks[layer]
+                    # Expand mask to match output shape
+                    if len(output.shape) == 4:  # Conv2d output
+                        return output * mask
+                    else:
+                        return output * mask.view(-1)
+                return output
+            return hook
         
-        for name, layer in self.conv_layers:
-            # For each filter, compute L1 norm across all channels
-            # Shape: (out_channels, in_channels, kernel_h, kernel_w)
-            weight = layer.weight.data
-            
-            # Compute L1 norm per filter (sum over in_channels, kernel_h, kernel_w)
-            filter_norms = torch.sum(torch.abs(weight), dim=(1, 2, 3))
-            l1_norms[name] = filter_norms.cpu().numpy()
-        
-        return l1_norms
+        # Register hooks for all Conv2d layers
+        for name, module in self.model.named_modules():
+            if isinstance(module, nn.Conv2d):
+                hook = module.register_forward_hook(make_mask_hook(module))
+                self.forward_hooks.append(hook)
     
-    def compute_threshold(self, l1_norms):
-        """Compute threshold based on pruning ratio"""
-        if self.threshold is not None:
-            return self.threshold
+    def remove_hooks(self):
+        """Remove forward hooks"""
+        for hook in self.forward_hooks:
+            hook.remove()
+        self.forward_hooks = []
+
+    def prune(self, use_soft_mask=False, temperature=1.0):
+        """
+        Layer-wise percentile pruning based on per-layer thresholds.
         
-        # Collect all norms
-        all_norms = []
-        for norms in l1_norms.values():
-            all_norms.extend(norms.tolist())
+        Args:
+            use_soft_mask: If True, use differentiable soft mask (for learnable ratio)
+            temperature: Temperature for soft mask (lower = sharper, higher = softer)
+        """
+        self.use_soft_mask = use_soft_mask  # Store for forward hooks
+        actual_ratios = {}
+        total_filters = 0
+        total_pruned = 0
         
-        all_norms = np.array(all_norms)
-        # Calculate threshold to prune pruning_ratio of filters
-        threshold = np.percentile(all_norms, self.pruning_ratio * 100)
-        return threshold
-    
-    def create_masks(self, threshold):
-        """Create binary masks for filters based on L1 norm threshold"""
-        masks = {}
-        l1_norms = self.compute_l1_norms()
-        
-        for name, layer in self.conv_layers:
-            filter_norms = l1_norms[name]
-            # Create mask: 1 for filters to keep, 0 for filters to prune
-            mask = (filter_norms >= threshold).astype(np.float32)
-            mask_tensor = torch.from_numpy(mask).to(layer.weight.device)
-            
-            # Update consecutive mask counts
-            # If filter is masked (mask == 0), increment count; otherwise reset to 0
-            is_masked = (mask_tensor == 0).long()
-            self.consecutive_mask_counts[name] = self.consecutive_mask_counts[name].to(layer.weight.device)
-            # Increment if masked, reset to 0 if not masked
-            self.consecutive_mask_counts[name] = (self.consecutive_mask_counts[name] + 1) * is_masked
-            
-            # Check if any filters have reached permanent mask threshold
-            should_permanently_mask = (self.consecutive_mask_counts[name] >= self.permanent_mask_epochs)
-            if should_permanently_mask.any():
-                # Update permanent masks: set to 0 for filters that should be permanently masked
-                self.permanent_masks[name] = self.permanent_masks[name].to(layer.weight.device)
-                self.permanent_masks[name] = self.permanent_masks[name] * (~should_permanently_mask).float()
-                print(f"  Layer {name}: {should_permanently_mask.sum().item()} filters permanently masked")
-            
-            masks[name] = mask_tensor
-        
-        self.masks = masks
-        return masks
-    
-    def apply_masks(self):
-        """Apply masks to convolutional layers (both temporary and permanent masks)"""
-        for name, layer in self.conv_layers:
-            permanent_mask = self.permanent_masks[name].to(layer.weight.device)
-            
-            if name in self.masks:
-                # Combine temporary mask with permanent mask
-                # Permanent mask takes precedence (if permanently masked, always keep it masked)
-                mask = self.masks[name]
-                # Combined mask: use minimum (0 if either mask is 0, 1 only if both are 1)
-                combined_mask = torch.minimum(mask, permanent_mask)
+        # Get current pruning ratio (this is differentiable if learnable_ratio=True)
+        if self.learnable_ratio:
+            # Get ratio as tensor (for gradient flow)
+            current_ratio = torch.sigmoid(self.pruning_ratio_param)
+        else:
+            current_ratio = self.pruning_ratio
+
+        for layer in self.model.modules():
+            if not isinstance(layer, nn.Conv2d):
+                continue
+
+            weight = layer.weight
+            out_channels = weight.shape[0]
+
+            # compute L1 norm per filter (keep as tensor for soft mask)
+            weight_flat = weight.view(out_channels, -1)
+            norms = weight_flat.abs().sum(dim=1)
+
+            # compute layer-wise threshold
+            # Convert to float for k calculation (detach if tensor)
+            ratio_val = current_ratio.item() if isinstance(current_ratio, torch.Tensor) else current_ratio
+            k = int(ratio_val * out_channels)
+
+            # enforce minimum channels to prevent collapse
+            k = min(k, out_channels - self.min_channels)
+            if k <= 0:
+                continue
+
+            # Get threshold value
+            if k < out_channels:
+                threshold = norms.kthvalue(k).values
             else:
-                # If no temporary mask exists, just apply permanent mask
-                combined_mask = permanent_mask
-            
-            # Expand mask to match weight dimensions
-            # Weight shape: (out_channels, in_channels, kernel_h, kernel_w)
-            mask_expanded = combined_mask.view(-1, 1, 1, 1)
-            # Zero out pruned filters
-            layer.weight.data *= mask_expanded
-    
-    def prune(self):
-        """Main pruning function: compute threshold and apply masks"""
-        l1_norms = self.compute_l1_norms()
-        threshold = self.compute_threshold(l1_norms)
-        masks = self.create_masks(threshold)
-        self.apply_masks()
+                threshold = norms.min()
+
+            # Build mask - use soft mask if learnable, hard mask otherwise
+            if use_soft_mask and self.learnable_ratio:
+                # Soft differentiable mask using sigmoid
+                # Distance from threshold determines mask value
+                # Positive distance = keep (mask ~1), negative = prune (mask ~0)
+                # Normalize distance for better gradient flow
+                norm_range = norms.max() - norms.min()
+                if norm_range > 1e-8:
+                    distance = (norms - threshold) / norm_range
+                else:
+                    distance = (norms - threshold)
+                mask = torch.sigmoid(distance / temperature).view(-1, 1, 1, 1)
+                # Store mask for forward hook (will be applied during forward pass)
+                self.masks[layer] = mask.detach().requires_grad_(False)  # Mask itself doesn't need grad
+                # Don't modify weights directly - let forward hook apply mask
+            else:
+                # Hard mask (non-differentiable but more aggressive)
+                mask = (norms > threshold).float().view(-1, 1, 1, 1)
+                self.masks[layer] = mask
+                # Apply hard mask directly to weights
+                layer.weight.data.mul_(mask)
+
+            # For hard mask, also zero bias and BN parameters
+            if not (use_soft_mask and self.learnable_ratio):
+                # Hard mask: apply to bias and BN
+                if layer.bias is not None:
+                    layer.bias.data.mul_(mask.view(-1))
+                if layer in self.bn_map:
+                    bn = self.bn_map[layer]
+                    bn.weight.data.mul_(mask.view(-1))
+                    bn.bias.data.mul_(mask.view(-1))
+            # For soft mask, bias/BN masking happens via forward hooks if needed
+
+            actual_ratios[layer] = k / out_channels
+            total_filters += out_channels
+            total_pruned += k
+
+        # Calculate overall statistics
+        overall_ratio = total_pruned / total_filters if total_filters > 0 else 0.0
+        # Return average threshold (approximate) and overall ratio
+        # For compatibility with training code that expects (threshold, ratio)
+        avg_threshold = current_ratio  # Approximate, since we use per-layer thresholds
         
-        # Calculate actual pruning ratio
-        total_filters = sum(len(norms) for norms in l1_norms.values())
-        pruned_filters = sum((mask == 0).sum().item() for mask in masks.values())
-        actual_ratio = pruned_filters / total_filters
-        
-        return threshold, actual_ratio
+        return avg_threshold, overall_ratio
+
+    def apply_masks(self):
+        """Re-enforce masks after optimizer update."""
+        for layer, mask in self.masks.items():
+            layer.weight.data.mul_(mask)
+            if layer.bias is not None:
+                layer.bias.data.mul_(mask.view(-1))
+            if layer in self.bn_map:
+                bn = self.bn_map[layer]
+                bn.weight.data.mul_(mask.view(-1))
+                bn.bias.data.mul_(mask.view(-1))
     
     def get_pruning_stats(self):
-        """Get statistics about current pruning state"""
+        """Get statistics about current pruning state."""
         if not self.masks:
             return None
         
         stats = {}
         total_filters = 0
         pruned_filters = 0
-        permanently_pruned_filters = 0
         
-        for name, mask in self.masks.items():
-            num_filters = len(mask)
-            num_pruned = (mask == 0).sum().item()
-            permanent_mask = self.permanent_masks[name]
-            num_permanently_pruned = (permanent_mask == 0).sum().item()
+        for layer, mask in self.masks.items():
+            num_filters = mask.shape[0]
+            num_pruned = int((mask == 0).sum().item())
+            num_remaining = num_filters - num_pruned
             
-            stats[name] = {
-                'total': num_filters,
-                'pruned': num_pruned,
-                'permanently_pruned': num_permanently_pruned,
-                'remaining': num_filters - num_pruned,
-                'ratio': num_pruned / num_filters,
-                'permanent_ratio': num_permanently_pruned / num_filters
-            }
+            # Get layer name for stats
+            layer_name = None
+            for name, module in self.model.named_modules():
+                if module is layer:
+                    layer_name = name
+                    break
+            
+            if layer_name:
+                stats[layer_name] = {
+                    'total': num_filters,
+                    'pruned': num_pruned,
+                    'remaining': num_remaining,
+                    'ratio': num_pruned / num_filters if num_filters > 0 else 0.0
+                }
+            
             total_filters += num_filters
             pruned_filters += num_pruned
-            permanently_pruned_filters += num_permanently_pruned
         
         stats['overall'] = {
             'total_filters': total_filters,
             'pruned_filters': pruned_filters,
-            'permanently_pruned_filters': permanently_pruned_filters,
             'remaining_filters': total_filters - pruned_filters,
-            'pruning_ratio': pruned_filters / total_filters,
-            'permanent_pruning_ratio': permanently_pruned_filters / total_filters
+            'pruning_ratio': pruned_filters / total_filters if total_filters > 0 else 0.0,
+            'permanent_pruning_ratio': 0.0  # Not used in this version, but needed for compatibility
         }
         
         return stats
-
