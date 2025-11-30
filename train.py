@@ -63,6 +63,9 @@ class PruningQuantizationTrainer:
         self.patience = 30  # Standard: allow more epochs for convergence
         self.best_val_acc = 0.0
         self.epochs_without_improvement = 0
+        self.min_epochs_before_early_stop = max(self.warmup_epochs + 10, 40)
+        self.overfit_window = 5
+        self.overfit_delta = 0.01
         
         # Training history
         self.history = {
@@ -275,6 +278,24 @@ class PruningQuantizationTrainer:
             self._first_val = False
         
         return epoch_loss, epoch_acc
+
+    def _detect_overfitting(self):
+        """Return True when train loss improves while validation loss degrades."""
+        if len(self.history['train_loss']) < self.overfit_window + 1:
+            return False
+        train_window = self.history['train_loss'][-self.overfit_window:]
+        val_window = self.history['val_loss'][-self.overfit_window:]
+        train_improved = (train_window[0] - train_window[-1]) > self.overfit_delta
+        val_worsened = (val_window[-1] - val_window[0]) > self.overfit_delta
+        return train_improved and val_worsened
+
+    def _should_stop_early(self, epoch):
+        """Gate early stopping to avoid stopping too soon."""
+        if epoch < self.min_epochs_before_early_stop:
+            return False
+        if self.epochs_without_improvement < self.patience:
+            return False
+        return self._detect_overfitting()
     
     def train(self, num_epochs=100, save_dir='./checkpoints'):
         """Main training loop"""
@@ -383,10 +404,10 @@ class PruningQuantizationTrainer:
             else:
                 self.epochs_without_improvement += 1
             
-            # Early stopping
-            if self.epochs_without_improvement >= self.patience:
+            # Early stopping with overfitting awareness
+            if self._should_stop_early(epoch):
                 print(f'\nEarly stopping triggered after {epoch} epochs.')
-                print(f'No improvement for {self.patience} epochs.')
+                print(f'Waited at least {self.min_epochs_before_early_stop} epochs and saw {self.patience} stagnant epochs with overfitting signs.')
                 print(f'Best validation accuracy: {best_acc:.2f}%')
                 break
             
@@ -411,7 +432,7 @@ def main():
     
     # Hyperparameters (standard settings from papers)
     batch_size = 128  # Standard batch size
-    num_epochs = 200  # Standard: 200-300 epochs for CIFAR-100
+    num_epochs = 100  # Run for 100 epochs per user request
     initial_pruning_ratio = 0.2  # Start with 20% pruning
     final_pruning_ratio = 0.4     # Then increase to 40% (20% + 20%)
     num_workers = 4
