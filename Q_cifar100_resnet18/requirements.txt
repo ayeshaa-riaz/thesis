@@ -1,0 +1,24 @@
+# Requirements for Q_cifar100_resnet18
+# Install with: pip install -r requirements.txt
+
+# PyTorch (adjust based on your CUDA version)
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Data processing and visualization
+numpy>=1.21.0
+matplotlib>=3.5.0
+pillow>=8.0.0
+seaborn>=0.11.0
+
+# Development tools
+tqdm>=4.64.0
+
+# Optional: For better performance
+tensorboard>=2.10.0
+
+# Metrics collection dependencies (optional but recommended)
+thop>=0.1.0  # For FLOPs calculation
+psutil>=5.8.0  # For memory footprint measurement
+pynvml>=11.0.0  # For GPU utilization (optional, requires NVIDIA GPU)

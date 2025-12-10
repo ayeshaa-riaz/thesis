@@ -12,7 +12,7 @@ def test_resnet():
     model = ResNet18(num_classes=100)
     x = torch.randn(2, 3, 32, 32)
     output = model(x)
-    print(f"✓ ResNet-18 forward pass: input {x.shape} -> output {output.shape}")
+    print(f" ResNet-18 forward pass: input {x.shape} -> output {output.shape}")
     assert output.shape == (2, 100), "Output shape mismatch!"
     return model
 
@@ -22,7 +22,7 @@ def test_pruning(model):
     pruner = StructuralPruner(model, pruning_ratio=0.3)
     threshold, actual_ratio = pruner.prune()
     stats = pruner.get_pruning_stats()
-    print(f"✓ Pruning applied: threshold={threshold:.4f}, actual_ratio={actual_ratio:.4f}")
+    print(f" Pruning applied: threshold={threshold:.4f}, actual_ratio={actual_ratio:.4f}")
     print(f"  Total filters: {stats['overall']['total_filters']}")
     print(f"  Pruned filters: {stats['overall']['pruned_filters']}")
     print(f"  Remaining filters: {stats['overall']['remaining_filters']}")
@@ -36,7 +36,7 @@ def test_quantization(model):
     x = torch.randn(2, 3, 32, 32)
     quantizer.enable()
     output = model(x)
-    print(f"✓ Quantization applied: input {x.shape} -> output {output.shape}")
+    print(f" Quantization applied: input {x.shape} -> output {output.shape}")
     assert output.shape == (2, 100), "Output shape mismatch!"
     return quantizer
 
@@ -55,8 +55,8 @@ def test_combined(model, pruner, quantizer):
     loss.backward()
     # Apply masks again
     pruner.apply_masks()
-    print(f"✓ Combined approach works: pruning ratio={ratio:.4f}, loss={loss.item():.4f}")
-    print("✓ Gradients computed successfully")
+    print(f" Combined approach works: pruning ratio={ratio:.4f}, loss={loss.item():.4f}")
+    print(" Gradients computed successfully")
 
 if __name__ == '__main__':
     print("=" * 60)
@@ -72,6 +72,6 @@ if __name__ == '__main__':
     test_combined(model, pruner, quantizer)
     
     print("\n" + "=" * 60)
-    print("All tests passed! ✓")
+    print("All tests passed! ")
     print("=" * 60)
 

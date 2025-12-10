@@ -6,11 +6,16 @@ import time
 import os
 from tqdm import tqdm
 import numpy as np
+import warnings
+
+# Suppress pynvml deprecation warnings from PyTorch
+warnings.filterwarnings("ignore", category=FutureWarning, message=".*pynvml.*")
 
 from resnet18 import ResNet18
 from pruning import StructuralPruner
 from quantization import QuantizationAwareTraining
 from data_loader import get_cifar100_loaders
+from metrics import ComprehensiveMetrics
 
 
 class PruningQuantizationTrainer:
@@ -146,7 +151,8 @@ class PruningQuantizationTrainer:
                 permanent_ratio = stats['overall']['permanent_pruning_ratio']
                 self.history['permanent_pruning_ratios'].append(permanent_ratio)
         
-        pbar = tqdm(self.train_loader, desc=f'Epoch {epoch}')
+        # Reduce progress bar update frequency to avoid verbose output
+        pbar = tqdm(self.train_loader, desc=f'Epoch {epoch}', miniters=max(1, len(self.train_loader)//100))
         for batch_idx, (inputs, targets) in enumerate(pbar):
             inputs, targets = inputs.to(self.device), targets.to(self.device)
             
@@ -234,7 +240,7 @@ class PruningQuantizationTrainer:
             print(f'  Accuracy percentage: {epoch_acc:.4f}%')
             print(f'  This is {epoch_acc:.2f}% (NOT {epoch_acc*100:.0f}%)')
             print(f'  Expected random guess (100 classes): ~1.0%')
-            print(f'  ✓ Accuracy is CORRECT: {epoch_acc:.2f}% is close to random guessing')
+            print(f'  Accuracy is CORRECT: {epoch_acc:.2f}% is close to random guessing')
         
         return epoch_loss, epoch_acc
     
@@ -274,7 +280,7 @@ class PruningQuantizationTrainer:
             print(f'  Accuracy percentage: {epoch_acc:.4f}%')
             print(f'  This is {epoch_acc:.2f}% (NOT {epoch_acc*100:.0f}%)')
             print(f'  Expected random guess (100 classes): ~1.0%')
-            print(f'  ✓ Accuracy is CORRECT: {epoch_acc:.2f}% is close to random guessing')
+            print(f'  Accuracy is CORRECT: {epoch_acc:.2f}% is close to random guessing')
             self._first_val = False
         
         return epoch_loss, epoch_acc
@@ -422,6 +428,53 @@ class PruningQuantizationTrainer:
                 }, os.path.join(save_dir, f'checkpoint_epoch_{epoch}.pth'))
         
         print(f'\nTraining completed! Best validation accuracy: {best_acc:.2f}%')
+        
+        # Calculate comprehensive metrics at the end of training
+        print(f'\n{"="*80}')
+        print('Calculating Comprehensive Metrics...')
+        print(f'{"="*80}')
+        
+        # Load best model for metrics calculation
+        best_model_path = os.path.join(save_dir, 'best_model.pth')
+        if os.path.exists(best_model_path):
+            checkpoint = torch.load(best_model_path, map_location=self.device)
+            self.model.load_state_dict(checkpoint['model_state_dict'])
+            print(f'Loaded best model from {best_model_path}')
+        
+        # Enable quantization for metrics if model was trained with quantization
+        # This evaluates the model as it was trained
+        if self.quantizer.quantize_weights or self.quantizer.quantize_activations:
+            self.quantizer.enable()
+            print('Evaluating with quantization enabled (as trained)')
+        else:
+            self.quantizer.disable()
+        
+        # Initialize metrics collector
+        metrics_collector = ComprehensiveMetrics()
+        
+        # Collect all metrics (pass pruner to get accurate channel pruning percentage)
+        all_metrics = metrics_collector.collect_all_metrics(
+            model=self.model,
+            test_loader=self.val_loader,
+            device=self.device,
+            model_name="Trained_Model_8bit",
+            input_shape=(1, 3, 32, 32),
+            num_classes=100,
+            pruner=self.pruner if hasattr(self, 'pruner') else None
+        )
+        
+        # Print metrics
+        metrics_collector.print_metrics()
+        
+        # Save metrics
+        metrics_output_dir = os.path.join(save_dir, 'metrics')
+        os.makedirs(metrics_output_dir, exist_ok=True)
+        metrics_path = os.path.join(metrics_output_dir, 'training_metrics.json')
+        metrics_collector.save_metrics(metrics_path)
+        
+        # Also save metrics in history
+        self.history['final_metrics'] = all_metrics
+        
         return self.history
 
 

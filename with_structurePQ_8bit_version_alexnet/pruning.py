@@ -231,3 +231,4 @@ class StructuralPruner:
         }
         
         return stats
+

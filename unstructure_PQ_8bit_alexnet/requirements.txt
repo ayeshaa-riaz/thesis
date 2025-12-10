@@ -1,0 +1,20 @@
+# Requirements for PQ_cifar100_alexnet
+# Install with: pip install -r requirements.txt
+
+# PyTorch (adjust based on your CUDA version)
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Data processing and visualization
+numpy>=1.21.0
+matplotlib>=3.5.0
+pillow>=8.0.0
+seaborn>=0.11.0
+
+# Development tools
+tqdm>=4.64.0
+
+# Optional: For better performance
+tensorboard>=2.10.0
+
