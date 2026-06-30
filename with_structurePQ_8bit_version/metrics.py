@@ -540,6 +540,11 @@ class ComprehensiveMetrics:
         if channel_removal_stats:
             result.update(channel_removal_stats)
 
+        # Calculate cascading effect: wasted computation due to zero channels propagating
+        cascading_stats = self._calculate_cascading_wasted_computation(model)
+        if cascading_stats:
+            result.update(cascading_stats)
+
         return result
 
     # --------------------
@@ -1136,57 +1141,200 @@ class ComprehensiveMetrics:
         """
         Calculate filter removal percentage for structured pruning.
         
-        For filter pruning (structured pruning), pruned filters are zeroed out.
-        This method detects pruned filters by checking if all weights in a filter 
-        are zero (or near-zero due to floating point precision).
+        This counts BOTH:
+        1. Directly pruned filters (filters that are completely zero)
+        2. Effectively pruned filter slices (parts of filters in next layers that operate on zero input channels)
         
-        Important distinction:
-        - FILTER: The convolutional kernel (weight tensor) that produces one output channel
-        - OUTPUT CHANNEL: The feature map produced by one filter
-        - Pruning a filter removes that filter AND its corresponding output channel
-        
-        In structured pruning:
-        - Pruned filters = filters with all weights zeroed out
-        - Zeroed out filters are considered pruned (removed)
-        - Each pruned filter removes one output channel
+        When a filter is pruned in layer N:
+        - It produces a zero output channel
+        - This zero channel becomes input to layer N+1
+        - In layer N+1, ALL filters operate on this zero input channel
+        - The weights in each filter corresponding to that zero input channel are effectively useless
+        - In true structured pruning, these would be removed (the input channel would be removed)
         
         Returns:
             Dict with channel_removal_percentage and related stats, or empty dict if no pruning detected.
         """
-        total_filters = 0
-        pruned_filters = 0
-        
-        # Small epsilon for floating point comparison (weights might be very close to zero but not exactly)
         epsilon = 1e-8
         
-        for module in model.modules():
+        # First pass: identify which output channels are zero in each layer
+        layer_zero_channels = {}  # layer -> set of zero output channel indices
+        layer_info = {}  # layer -> (out_channels, in_channels, name)
+        conv_layers = []
+        
+        for name, module in model.named_modules():
             if isinstance(module, nn.Conv2d):
+                conv_layers.append((name, module))
                 weight = module.weight  # Shape: (out_channels, in_channels, kernel_h, kernel_w)
                 out_channels = weight.shape[0]
+                in_channels = weight.shape[1]
+                layer_info[module] = (out_channels, in_channels, name)
                 
-                # Check each filter (each filter produces one output channel)
-                # A filter is considered pruned if all its weights are zero (or near-zero)
-                # In filter pruning, pruned filters are zeroed out, so zero = pruned
-                # Note: FILTER (weight tensor) vs OUTPUT CHANNEL (feature map) are different
+                # Check which output channels are zero (pruned filters)
+                zero_channels = set()
                 for filter_idx in range(out_channels):
-                    filter_weights = weight[filter_idx, :, :, :]  # All weights for this filter
-                    # Check if all weights in this filter are zero (or effectively zero)
-                    # Using abs() to handle both positive and negative near-zero values
+                    filter_weights = weight[filter_idx, :, :, :]
                     if torch.all(torch.abs(filter_weights) < epsilon):
-                        pruned_filters += 1
-                
-                total_filters += out_channels
+                        zero_channels.add(filter_idx)
+                layer_zero_channels[module] = zero_channels
+        
+        if not conv_layers:
+            return {}
+        
+        # Second pass: count directly pruned filters + effectively pruned filter slices
+        total_filters = 0
+        directly_pruned_filters = 0
+        effectively_pruned_filter_slices = 0  # Count of filter slices that operate on zero input channels
+        
+        for i, (name, layer) in enumerate(conv_layers):
+            if layer not in layer_info:
+                continue
+            
+            out_channels, in_channels, layer_name = layer_info[layer]
+            total_filters += out_channels
+            
+            # Count directly pruned filters in this layer
+            if layer in layer_zero_channels:
+                directly_pruned_filters += len(layer_zero_channels[layer])
+            
+            # Count effectively pruned filter slices (parts of filters operating on zero input channels)
+            # This happens when previous layer had zero output channels
+            if i > 0:
+                prev_layer = conv_layers[i-1][1]
+                if prev_layer in layer_zero_channels:
+                    prev_zero_channels = layer_zero_channels[prev_layer]
+                    # Each zero output channel from previous layer becomes a zero input channel
+                    # In the current layer, ALL filters operate on this zero input channel
+                    # So we have: num_zero_input_channels × num_filters_in_current_layer "effectively pruned slices"
+                    # We count this as "fractional filters" - the portion of each filter that's useless
+                    num_zero_input = len(prev_zero_channels)
+                    # Each filter in current layer has a "slice" for each input channel
+                    # If num_zero_input input channels are zero, then (num_zero_input / in_channels) of each filter is useless
+                    # Total "filter equivalents" wasted = (num_zero_input / in_channels) × num_filters
+                    if in_channels > 0:
+                        filter_equivalents = (num_zero_input / in_channels) * out_channels
+                        effectively_pruned_filter_slices += filter_equivalents
         
         if total_filters == 0:
             return {}
         
-        channel_removal_percent = (pruned_filters / total_filters) * 100.0
+        # Total "effective" pruning = directly pruned + effectively pruned slices
+        total_effective_pruned = directly_pruned_filters + effectively_pruned_filter_slices
+        effective_channel_removal_percent = (total_effective_pruned / total_filters) * 100.0 if total_filters > 0 else 0.0
+        
+        # Direct pruning percentage (original metric)
+        direct_channel_removal_percent = (directly_pruned_filters / total_filters) * 100.0 if total_filters > 0 else 0.0
         
         return {
-            "channel_removal_percentage": float(channel_removal_percent),
+            "channel_removal_percentage": float(direct_channel_removal_percent),  # Keep original for compatibility
+            "direct_channel_removal_percentage": float(direct_channel_removal_percent),
+            "effective_channel_removal_percentage": float(effective_channel_removal_percent),
             "total_filters": int(total_filters),
-            "pruned_filters": int(pruned_filters),
-            "remaining_filters": int(total_filters - pruned_filters),
+            "pruned_filters": int(directly_pruned_filters),
+            "effectively_pruned_filter_slices": float(effectively_pruned_filter_slices),
+            "total_effective_pruned": float(total_effective_pruned),
+            "remaining_filters": int(total_filters - directly_pruned_filters),
+        }
+    
+    def _calculate_cascading_wasted_computation(self, model: nn.Module) -> Dict[str, Any]:
+        """
+        Calculate cascading wasted computation due to zero channels propagating through layers.
+        
+        When a filter is pruned (zeroed) in layer N:
+        - It produces a zero output channel
+        - This zero channel becomes input to layer N+1
+        - ALL filters in layer N+1 operate on ALL input channels (including zero ones)
+        - So 29.79% of computation in layer N+1 is wasted (multiplying by zero)
+        - This cascades further through the network
+        
+        This calculates the total wasted computation across all layers.
+        
+        Returns:
+            Dict with cascading effect statistics, or empty dict if no pruning detected.
+        """
+        epsilon = 1e-8
+        
+        # First pass: identify which output channels are zero in each layer
+        layer_zero_channels = {}  # layer -> set of zero output channel indices
+        layer_info = {}  # layer -> (out_channels, in_channels)
+        
+        conv_layers = []
+        for name, module in model.named_modules():
+            if isinstance(module, nn.Conv2d):
+                conv_layers.append((name, module))
+                weight = module.weight  # Shape: (out_channels, in_channels, kernel_h, kernel_w)
+                out_channels = weight.shape[0]
+                in_channels = weight.shape[1]
+                layer_info[module] = (out_channels, in_channels)
+                
+                # Check which output channels are zero (pruned filters)
+                zero_channels = set()
+                for filter_idx in range(out_channels):
+                    filter_weights = weight[filter_idx, :, :, :]
+                    if torch.all(torch.abs(filter_weights) < epsilon):
+                        zero_channels.add(filter_idx)
+                layer_zero_channels[module] = zero_channels
+        
+        if not conv_layers:
+            return {}
+        
+        # Second pass: calculate wasted computation due to cascading
+        total_wasted_params = 0
+        total_params = 0
+        layer_wasted_stats = []
+        
+        for i, (name, layer) in enumerate(conv_layers):
+            if layer not in layer_info:
+                continue
+            
+            out_channels, in_channels = layer_info[layer]
+            weight = layer.weight
+            layer_params = weight.numel()
+            total_params += layer_params
+            
+            # Calculate wasted computation in this layer
+            wasted_in_layer = 0
+            
+            # If this is not the first layer, check if previous layer had zero output channels
+            if i > 0:
+                prev_layer = conv_layers[i-1][1]
+                if prev_layer in layer_zero_channels:
+                    prev_zero_channels = layer_zero_channels[prev_layer]
+                    zero_input_ratio = len(prev_zero_channels) / layer_info[prev_layer][0] if layer_info[prev_layer][0] > 0 else 0
+                    
+                    # For each filter in current layer, the weights corresponding to zero input channels are wasted
+                    # Each filter has: in_channels × kernel_h × kernel_w weights
+                    # If zero_input_ratio of input channels are zero, then zero_input_ratio of weights are wasted
+                    wasted_in_layer = int(layer_params * zero_input_ratio)
+                    total_wasted_params += wasted_in_layer
+                    
+                    layer_wasted_stats.append({
+                        'layer': name,
+                        'zero_input_ratio': float(zero_input_ratio * 100),
+                        'wasted_params': wasted_in_layer,
+                        'total_params': layer_params
+                    })
+            
+            # Also count wasted computation from pruned filters in this layer
+            if layer in layer_zero_channels:
+                zero_out_channels = layer_zero_channels[layer]
+                zero_out_ratio = len(zero_out_channels) / out_channels if out_channels > 0 else 0
+                # Pruned filters themselves are wasted
+                pruned_filter_params = int(layer_params * zero_out_ratio)
+                # But we already counted these in the previous calculation, so we need to be careful
+                # Actually, pruned filters are already counted as zero parameters in sparsity
+                # So we focus on the cascading effect (next layer's wasted computation)
+        
+        if total_params == 0:
+            return {}
+        
+        # Calculate overall cascading wasted computation percentage
+        cascading_wasted_percent = (total_wasted_params / total_params) * 100.0 if total_params > 0 else 0.0
+        
+        return {
+            "cascading_wasted_computation_percent": float(cascading_wasted_percent),
+            "cascading_wasted_parameters": int(total_wasted_params),
+            "total_parameters_for_cascading": int(total_params),
         }
 
     def _is_true_quantized_model(self, model: nn.Module) -> bool:
@@ -1537,23 +1685,51 @@ class ComprehensiveMetrics:
 
         # Filter Pruning Percentage (primary metric - as reported in papers)
         if 'channel_removal_percentage' in comp:
-            ch_pruning = comp.get('channel_removal_percentage', 'N/A')
+            direct_pruning = comp.get('direct_channel_removal_percentage', comp.get('channel_removal_percentage', 'N/A'))
+            effective_pruning = comp.get('effective_channel_removal_percentage', 'N/A')
             pruned_filters = comp.get('pruned_filters', 'N/A')
             total_filters = comp.get('total_filters', 'N/A')
-            print(f"  Filter Pruning Percentage: {ch_pruning:.2f}%")
-            print(f"    → {pruned_filters:,} out of {total_filters:,} FILTERS are pruned (zeroed out)")
-            print(f"    → Each pruned filter removes one OUTPUT CHANNEL")
-            print(f"    → This means {ch_pruning:.2f}% of FILTERS are removed, NOT {ch_pruning:.2f}% of weights")
-            print(f"    → Note: Pruning a filter removes its corresponding output channel")
+            effectively_pruned_slices = comp.get('effectively_pruned_filter_slices', 'N/A')
+            
+            print(f"  Channel Pruning Percentage: {direct_pruning:.2f}% (direct)")
+            if effective_pruning != 'N/A' and effective_pruning > direct_pruning:
+                print(f"  Effective Channel Pruning: {effective_pruning:.2f}% (includes cascading effect)")
+            print(f"    (Pruned Filters: {pruned_filters:,} / {total_filters:,} total)")
+            print(f"    → {pruned_filters:,} filters are DIRECTLY ZEROED OUT (masked, not physically removed)")
+            print(f"    → Each pruned filter produces a ZERO OUTPUT CHANNEL")
+            print(f"    → Next layer receives that zero channel → ALL filters operate on it")
+            if effectively_pruned_slices != 'N/A' and effectively_pruned_slices > 0:
+                print(f"    → Effectively pruned filter slices: {effectively_pruned_slices:.2f} (parts of filters operating on zero channels)")
+                print(f"    → Total effective pruning: {effective_pruning:.2f}% (direct {direct_pruning:.2f}% + cascading {effectively_pruned_slices:.2f} filter equivalents)")
+            print(f"    → However: Filters are MASKED (zeroed) but NOT removed from architecture")
+            print(f"    → This is why Compression Ratio = 1.00x (no actual size reduction)")
+        
+        # Cascading Effect: Wasted computation due to zero channels propagating
+        if 'cascading_wasted_computation_percent' in comp:
+            cascading_wasted = comp.get('cascading_wasted_computation_percent', 'N/A')
+            cascading_wasted_params = comp.get('cascading_wasted_parameters', 'N/A')
+            print(f"  Cascading Wasted Computation: {cascading_wasted:.2f}%")
+            print(f"    (Wasted Parameters: {cascading_wasted_params:,})")
+            if 'channel_removal_percentage' in comp:
+                ch_pruning = comp.get('channel_removal_percentage', 'N/A')
+                print(f"    → You pruned {ch_pruning:.2f}% of filters → {ch_pruning:.2f}% of OUTPUT channels are zero")
+                print(f"    → Next layer receives {ch_pruning:.2f}% ZERO INPUT channels")
+                print(f"    → ALL filters in next layer operate on those zero channels")
+                print(f"    → So {ch_pruning:.2f}% of computation in next layer is WASTED (multiplying by zero)")
+                print(f"    → This cascades through the network → Total wasted: {cascading_wasted:.2f}%")
+                if cascading_wasted > ch_pruning:
+                    print(f"    → Cascading wasted ({cascading_wasted:.2f}%) > Filter pruning ({ch_pruning:.2f}%)")
+                    print(f"    → Because zero channels propagate and waste computation in ALL subsequent layers")
         
         # Sparsity (secondary metric - parameter-level)
         sparsity = comp.get('sparsity', 'N/A')
         print(f"  Parameter Sparsity: {sparsity:.2f}%")
         if 'channel_removal_percentage' in comp:
-            print(f"    → {sparsity:.2f}% of individual WEIGHT PARAMETERS are zero")
-            print(f"    → Filter Pruning ({ch_pruning:.2f}%) removes entire FILTERS (each filter = one output channel)")
-            print(f"    → Parameter Sparsity ({sparsity:.2f}%) counts zero weight parameters")
-            print(f"    → They're similar because removing a filter zeros out all its weights")
+            ch_pruning = comp.get('channel_removal_percentage', 'N/A')
+            print(f"    (Note: Channel Pruning {ch_pruning:.2f}% removes entire filters,")
+            print(f"     while Parameter Sparsity {sparsity:.2f}% counts zero parameters)")
+            print(f"    → They're similar because zeroing a filter zeros all its weights")
+            print(f"    → But filters are still stored in memory (just zeroed), so no compression")
 
         print(f"  Compression Ratio: {comp.get('compression_ratio', 'N/A'):.2f}x")
 

@@ -1,0 +1,10 @@
+torch>=1.8.0
+torchvision>=0.9.0
+matplotlib>=3.3.0
+numpy>=1.19.0
+seaborn>=0.11.0
+jupyter>=1.0.0
+
+# Metrics collection dependencies (optional but recommended)
+psutil>=5.8.0  # For memory footprint measurement
+pynvml>=11.0.0  # For GPU utilization (optional, requires NVIDIA GPU)
